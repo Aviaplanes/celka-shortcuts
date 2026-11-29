@@ -7,6 +7,8 @@
 #include <shlwapi.h>
 #include <algorithm>
 #include <cwchar>
+#include <map>
+#include <iterator>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
@@ -25,7 +27,7 @@ constexpr wchar_t APP_NAME[]  = L"celkas";
 constexpr wchar_t RUN_KEY[]   = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr BYTE    MASK_VK     = 0xE8;  
 
-enum Action { ACT_TERMINAL, ACT_CLOSE, ACT_BROWSER, ACT_GRAB, ACT_RESIZE, ACT_DISCORD, ACT_NONE = -1 };
+enum Action { ACT_TERMINAL, ACT_CLOSE, ACT_BROWSER, ACT_GRAB, ACT_RESIZE, ACT_DISCORD, ACT_FULLSCREEN, ACT_NONE = -1 };
 enum class Op { None, Grab, Resize };
 
 HWND  g_hwnd = nullptr;
@@ -39,6 +41,8 @@ POINT g_startPt{};
 RECT  g_startRect{};
 POINT g_grabOff{};
 bool  g_left = false, g_top = false;
+struct FsState { LONG_PTR style, exStyle; RECT rect; bool zoomed; };
+std::map<HWND, FsState> g_fs;   // окна, которые сейчас в фуллскрине
 
 int ActionForVk(DWORD vk) {
     switch (vk) {
@@ -48,6 +52,7 @@ int ActionForVk(DWORD vk) {
         case 'Z': return ACT_GRAB;
         case 'X': return ACT_RESIZE;
         case 'D': return ACT_DISCORD;
+        case 'F': return ACT_FULLSCREEN;
     }
     return ACT_NONE;
 }
@@ -112,6 +117,50 @@ void CloseWindowUnderCursor() {
     if (HWND w = WindowUnderCursor()) PostMessageW(w, WM_CLOSE, 0, 0);
 }
 
+void ToggleFullscreen() {
+    // чистим записи про закрытые окна
+    for (auto it = g_fs.begin(); it != g_fs.end();)
+        it = IsWindow(it->first) ? std::next(it) : g_fs.erase(it);
+
+    HWND w = WindowUnderCursor();
+    if (!w) return;
+    if (g_op != Op::None && g_target == w) { KillTimer(g_hwnd, TIMER_ID); g_op = Op::None; g_target = nullptr; }
+
+    auto it = g_fs.find(w);
+    if (it != g_fs.end()) {                       // выход из фуллскрина
+        const FsState s = it->second;
+        g_fs.erase(it);
+        SetWindowLongPtrW(w, GWL_STYLE, s.style);
+        SetWindowLongPtrW(w, GWL_EXSTYLE, s.exStyle);
+        SetWindowPos(w, nullptr, s.rect.left, s.rect.top,
+                     s.rect.right - s.rect.left, s.rect.bottom - s.rect.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        if (s.zoomed) ShowWindow(w, SW_MAXIMIZE);
+        return;
+    }
+
+    // вход в фуллскрин
+    FsState s{};
+    s.zoomed = IsZoomed(w) != FALSE;
+    if (s.zoomed) ShowWindow(w, SW_RESTORE);      // запоминаем нормальный размер
+    GetWindowRect(w, &s.rect);
+    s.style   = GetWindowLongPtrW(w, GWL_STYLE);
+    s.exStyle = GetWindowLongPtrW(w, GWL_EXSTYLE);
+
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) return;
+
+    g_fs[w] = s;
+    SetWindowLongPtrW(w, GWL_STYLE, s.style & ~(LONG_PTR)(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU |
+                                                          WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
+    SetWindowLongPtrW(w, GWL_EXSTYLE, s.exStyle & ~(LONG_PTR)(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE |
+                                                              WS_EX_STATICEDGE | WS_EX_WINDOWEDGE));
+    SetWindowPos(w, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                 mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    SetForegroundWindow(w);                       // чтобы панель задач спряталась
+}
+
 void EndOp() {
     if (g_op != Op::None) KillTimer(g_hwnd, TIMER_ID);
     g_op = Op::None;
@@ -122,6 +171,7 @@ void BeginOp(Op op) {
     EndOp();
     HWND w = WindowUnderCursor();
     if (!w) return;
+    if (g_fs.count(w)) return;
     if (op == Op::Resize && !(GetWindowLongW(w, GWL_STYLE) & WS_THICKFRAME)) return;
 
     if (IsZoomed(w)) ShowWindow(w, SW_RESTORE);
@@ -276,6 +326,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 EndOp();
             return 0;
         }
+        case ACT_FULLSCREEN: ToggleFullscreen(); break;
         case WM_TIMER:
             if (wp == TIMER_ID) Tick();
             return 0;
